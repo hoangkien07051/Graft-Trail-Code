@@ -41,7 +41,7 @@ export type SkipWhy = "headless" | "ancestor-under-30" | "unreadable" | "too-old
  * A scratch folder (/tmp, the OS temp folder, /var/folders, a `/scratchpad/` segment), as 1a's skills gate
  * reads one, unless the checkout itself is in one: then its own sessions are its own.
  */
-function scratch(cwd: string, top: string): boolean {
+export function scratch(cwd: string, top: string): boolean {
   // Windows paths ignore case (c:\ and C:\ are one folder) and resolve() gives them '\'.
   const fold = (x: string) => (process.platform === "win32" ? x.toLowerCase() : x);
   const pad = (path: string) => `${fold(resolve(path))}${sep}`.includes(`${sep}scratchpad${sep}`);
@@ -56,7 +56,7 @@ function scratch(cwd: string, top: string): boolean {
 }
 
 function git(dir: string, args: string[]): string {
-  const r = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", timeout: 5000 });
+  const r = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", timeout: 5000, windowsHide: true });
   return r.status === 0 ? r.stdout.trim() : "";
 }
 
@@ -146,7 +146,7 @@ export function sessionFiles(roots: string[], home: string = homedir()): string[
  * project folder or a transcript that is a link is left out (b5 review): it can bring in a file from anywhere,
  * another person's sessions among them, and init takes them as the person's words. So is anything not a plain file.
  */
-function transcriptFiles(home: string): { folder: string; path: string; size: number; mtimeMs: number; readable: boolean }[] {
+export function transcriptFiles(home: string): { folder: string; path: string; size: number; mtimeMs: number; readable: boolean }[] {
   const projects = join(home, ".claude", "projects");
   let folders: string[];
   try {

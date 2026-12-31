@@ -24,6 +24,7 @@ import { createRequire } from "node:module";
 import { contentHash } from "../util/id.js";
 import type { Kind, NodeV1 } from "./types.js";
 import type { ExtractResult, Language, RawEdge } from "./extract.js";
+import { webTreeSitter } from "./wasm-runtime.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -47,7 +48,7 @@ export const GENERIC_LANGS: readonly GenericLang[] = [
   { name: "rust", exts: [".rs"], wasm: "rust" },
   { name: "java", exts: [".java"], wasm: "java" },
   { name: "c", exts: [".c", ".h"], wasm: "c" },
-  { name: "cpp", exts: [".cpp", ".cc", ".cxx", ".hpp", ".hh"], wasm: "cpp" },
+  { name: "cpp", exts: [".cpp", ".cc", ".cxx", ".hpp", ".hh", ".mq5", ".mqh"], wasm: "cpp" },
   { name: "ruby", exts: [".rb"], wasm: "ruby" },
   { name: "c_sharp", exts: [".cs"], wasm: "c_sharp" },
   // These ship a tags.scm (calls + symbols); ocaml/zig have none and use the
@@ -62,13 +63,17 @@ export const GENERIC_LANGS: readonly GenericLang[] = [
   { name: "nix", exts: [".nix"], wasm: "nix" },
   { name: "lua", exts: [".lua"], wasm: "lua" },
   { name: "gleam", exts: [".gleam"], wasm: "gleam" },
+  { name: "powershell", exts: [".ps1", ".psm1"], wasm: "powershell" },
+  { name: "julia", exts: [".jl"], wasm: "julia" },
+  { name: "glsl", exts: [".glsl"], wasm: "glsl" }, // #293; gdscript is #299
+  { name: "bash", exts: [".sh", ".bash"], wasm: "bash" },
 ];
 
 /**
- * WASM stand-ins for the depth tier, used only for a language whose native grammar
- * did not load (native.ts): npm 12 skips the install script that builds
- * `tree-sitter-kotlin`, for one. They claim no extension, so `genericLangOf` never
- * returns them; the build picks one by asking {@link fallbackLangOf}. Output is the
+ * Stand-ins for the depth tier, used only for a language whose own grammar did not
+ * load (depth-parser.ts), as after a broken install. They claim no extension, so
+ * `genericLangOf` never returns them; the build picks one by asking
+ * {@link fallbackLangOf}. Output is the
  * breadth tier's: symbols and bare-name calls, no receiver types or bindings.
  * Kotlin, Swift and PHP use their vendored queries/<name>.scm; the rest use the
  * bundle's own tags.scm (typescript's builds on javascript's, as upstream does).
@@ -122,7 +127,6 @@ const KIND: Record<string, Kind> = {
 export interface Loaded { language: unknown; query: unknown | null }
 const loaded = new Map<string, Loaded>();
 let tsMod: typeof import("web-tree-sitter") | null = null;
-let initPromise: Promise<void> | null = null;
 
 function requireWasm(wasm: string): Buffer | null {
   // Resolve the grammar wasm from the tree-sitter-wasm bundle (its package.json
@@ -167,11 +171,7 @@ export async function warmGenericGrammars(langNames: Iterable<string>): Promise<
   const want = new Set(langNames);
   const need = [...want].filter((n) => !loaded.has(n) && rowNamed(n) !== undefined);
   if (need.length === 0) return;
-  if (!tsMod) {
-    tsMod = await import("web-tree-sitter");
-    initPromise = initPromise ?? tsMod.Parser.init();
-  }
-  await initPromise;
+  tsMod = await webTreeSitter();
   const { Language, Query } = tsMod;
   for (const name of need) {
     const row = rowNamed(name)!;
@@ -214,13 +214,9 @@ export function swapGrammarForTest(name: string, entry: Loaded | null): Loaded |
  *
  * Shared with the container tier (container.ts), which needs a grammar to find
  * where an embedded language starts but none of the tags.scm machinery above.
- * Kept here so web-tree-sitter is initialised exactly once per process. */
+ * The runtime itself is shared with every WASM tier (wasm-runtime.ts). */
 export async function loadWasmLanguage(wasm: string): Promise<unknown | null> {
-  if (!tsMod) {
-    tsMod = await import("web-tree-sitter");
-    initPromise = initPromise ?? tsMod.Parser.init();
-  }
-  await initPromise;
+  tsMod = await webTreeSitter();
   const bytes = requireWasm(wasm);
   if (!bytes) return null;
   try {
@@ -232,18 +228,54 @@ export async function loadWasmLanguage(wasm: string): Promise<unknown | null> {
 
 const PARSE_CHUNK = 16384; // <32KB slices — same tree-sitter limit workaround as extract.ts
 
-/** Parse with an already-loaded grammar. Returns the root node, or null if the
- * grammar was never warmed or the parse blew up. Companion to
- * `loadWasmLanguage` for callers outside this module. */
-export function parseWasm(language: unknown, source: string): TsNode | null {
-  if (!tsMod) return null;
+/**
+ * One parser per grammar, reused for every file in that grammar.
+ *
+ * web-tree-sitter's `Parser` and `Tree` live in the WASM heap, which the JS garbage
+ * collector never frees: each needs an explicit `.delete()`. A new parser per file
+ * plus an undeleted tree per file grew the heap with every file until the Emscripten
+ * module aborted (~10k files on a C# repo), and every file parsed after that failed
+ * with `Aborted()` (#569). Reusing the parser and deleting each tree keeps the heap
+ * flat however many files a build parses.
+ */
+const parsers = new Map<unknown, import("web-tree-sitter").Parser>();
+
+/** Parse `source` with a reused parser for `language`. The caller owns the returned
+ * tree and must `.delete()` it. A parser that threw is dropped, not reused: its WASM
+ * state is unknown after a failure. */
+function parseTree(language: unknown, source: string): import("web-tree-sitter").Tree | null {
+  let parser = parsers.get(language);
   try {
-    const parser = new tsMod.Parser();
-    parser.setLanguage(language as never);
-    const tree = parser.parse((i: number) => source.slice(i, i + PARSE_CHUNK));
-    return (tree?.rootNode as TsNode) ?? null;
+    if (!parser) {
+      parser = new tsMod!.Parser();
+      parser.setLanguage(language as never);
+      parsers.set(language, parser);
+    }
+    return parser.parse((i: number) => source.slice(i, i + PARSE_CHUNK));
+  } catch (err) {
+    parsers.delete(language);
+    try { parser?.delete(); } catch { /* already unusable */ }
+    throw err;
+  }
+}
+
+/** Parse with an already-loaded grammar and hand the root node to `use`. Returns
+ * `use`'s result, or null if the grammar was never warmed or the parse blew up.
+ * The tree is freed when `use` returns, so the node must not escape it. Companion
+ * to `loadWasmLanguage` for callers outside this module. */
+export function parseWasm<T>(language: unknown, source: string, use: (root: TsNode) => T): T | null {
+  if (!tsMod) return null;
+  let tree: import("web-tree-sitter").Tree | null;
+  try {
+    tree = parseTree(language, source);
   } catch {
     return null;
+  }
+  if (!tree) return null;
+  try {
+    return use(tree.rootNode as TsNode);
+  } finally {
+    tree.delete();
   }
 }
 
@@ -279,9 +311,7 @@ export function extractGeneric(rel: string, source: string, langName: string): E
 
   let tree;
   try {
-    const parser = new tsMod.Parser();
-    parser.setLanguage(entry.language as never);
-    tree = parser.parse((i: number) => source.slice(i, i + PARSE_CHUNK));
+    tree = parseTree(entry.language, source);
   } catch (err) {
     // A grammar that throws (e.g. a WASM "memory access out of bounds" from an
     // external scanner) is not a per-file syntax problem: swallowing it here left
@@ -291,7 +321,17 @@ export function extractGeneric(rel: string, source: string, langName: string): E
     throw new Error(`${langName} grammar threw: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (!tree) return { nodes, rawEdges };
+  try {
+    return extractFromTree(tree.rootNode as TsNode, rel, source, langName, entry, nodes, rawEdges);
+  } finally {
+    tree.delete(); // WASM memory: never garbage-collected (see `parsers`)
+  }
+}
 
+function extractFromTree(
+  root: TsNode, rel: string, source: string, langName: string, entry: Loaded,
+  nodes: NodeV1[], rawEdges: RawEdge[],
+): ExtractResult {
   const minted = new Set<string>([rel]);
   const lines = source.split("\n");
   const defs: Def[] = [];
@@ -323,17 +363,18 @@ export function extractGeneric(rel: string, source: string, langName: string): E
   };
 
   if (entry.query) {
-    tagsExtract(entry.query, tree.rootNode as TsNode, rel, mkDef, defs, rawEdges, langName);
+    tagsExtract(entry.query, root, rel, mkDef, defs, rawEdges, langName);
   } else {
-    walkExtract(tree.rootNode as TsNode, mkDef); // no tags.scm → symbols only
+    walkExtract(root, mkDef); // no tags.scm → symbols only
   }
   // The preprocessor is invisible to tags.scm, but in C/C++ a local `#include "x.h"`
   // IS the dependency graph — capture it as a file→file import. Likewise a Rust
   // `use crate::…` is an in-crate module dependency.
-  if (langName === "c" || langName === "cpp") extractIncludes(tree.rootNode as TsNode, rel, rawEdges);
-  else if (langName === "rust") extractUses(tree.rootNode as TsNode, rel, rawEdges);
-  else if (langName === "php") extractPhpUses(tree.rootNode as TsNode, rel, rawEdges);
-  else if (langName === "gleam") extractGleamModules(tree.rootNode as TsNode, rel, defs, rawEdges);
+  if (langName === "c" || langName === "cpp") extractIncludes(root, rel, rawEdges);
+  else if (langName === "rust") extractUses(root, rel, rawEdges);
+  else if (langName === "php") extractPhpUses(root, rel, rawEdges);
+  else if (langName === "gleam") extractGleamModules(root, rel, defs, rawEdges);
+  else if (langName === "elixir") extractElixir(root, rel, nodes, defs, rawEdges);
   return { nodes, rawEdges };
 }
 
@@ -607,6 +648,185 @@ function extractGleamModules(root: TsNode, rel: string, defs: Def[], rawEdges: R
   visit(root, null, NONE);
 }
 
+/** Elixir: module-scoped alias resolution for remote calls.
+ *
+ * The tags query captures `Cart.total(x)` as the bare name `total` (the `dot`'s right
+ * identifier) and throws the receiver away, so resolve.ts has to drop it as ambiguous the
+ * moment a second `total` exists anywhere in the repo — which in Elixir is always. This pass
+ * re-walks the tree with a `defmodule` scope stack and each scope's `alias` table and
+ * emits the remote call receiver-typed (`recvType` = the aliased module's full name), so
+ * `resolveTypedMember` settles it through the ownerMethod index. It also stamps each `def*`
+ * with its module (`owner`) and arity — what populates that index for Elixir — and each
+ * module with its full name (`fqn`; a nested module's `name` is the bare last segment).
+ *
+ * Handled: `alias A.B.C`, `as:`, `alias A.{B, C}`, `alias __MODULE__.{..}`, `defmodule`
+ * under an aliased prefix, nested-`defmodule` auto-aliases, `__MODULE__.fun()`, `&Mod.fun/N`
+ * captures, and the extra argument a `|>` supplies. Not handled (needs the compiler):
+ * `import`, macro-generated functions (resolve.ts lands those on the module node),
+ * `apply/3`, module attributes as receivers. An alias declared inside a function body is
+ * treated as module-scoped (leaks forward): over-approximates rather than under-resolves. */
+function extractElixir(root: TsNode, rel: string, nodes: NodeV1[], defs: Def[], rawEdges: RawEdge[]): void {
+  const DEF_HEADS = new Set([
+    "def", "defp", "defmacro", "defmacrop", "defguard", "defguardp", "defdelegate", "defn", "defnp",
+  ]);
+  const defByStart = new Map(defs.map((d) => [d.startIndex, d]));
+  const nodeById = new Map(nodes.map((n) => [n.id, n]));
+  const enclosing = (at: number): Def | undefined =>
+    defs
+      .filter((d) => d.startIndex <= at && at < d.endIndex)
+      .sort((a, b) => a.endIndex - a.startIndex - (b.endIndex - b.startIndex))[0];
+  const kids = (n: TsNode): TsNode[] => {
+    const out: TsNode[] = [];
+    const count = n.namedChildCount ?? 0;
+    for (let i = 0; i < count; i++) {
+      const c = n.namedChild?.(i);
+      if (c) out.push(c);
+    }
+    return out;
+  };
+  const field = (n: TsNode | null | undefined, k: string): TsNode | null =>
+    n?.childForFieldName?.(k) ?? null;
+
+  type Scope = { fqn: string | null; aliases: Map<string, string> };
+  const scopes: Scope[] = [{ fqn: null, aliases: new Map() }];
+  const cur = (): Scope => scopes[scopes.length - 1];
+  const lookup = (first: string): string | null => {
+    for (let i = scopes.length - 1; i >= 0; i--) {
+      const v = scopes[i].aliases.get(first);
+      if (v) return v;
+    }
+    return null;
+  };
+  // "Cart.Sub" → "Shop.Checkout.Cart.Sub" when `Cart` is aliased; else as written.
+  const expand = (text: string): string => {
+    const segs = text.split(".");
+    const hit = lookup(segs[0]);
+    return hit ? [hit, ...segs.slice(1)].join(".") : text;
+  };
+  const argsOf = (call: TsNode): TsNode | null => kids(call).find((c) => c.type === "arguments") ?? null;
+  const headOf = (call: TsNode): string | null => {
+    const t = field(call, "target");
+    return t?.type === "identifier" ? t.text : null;
+  };
+  const opOf = (n: TsNode | null): string | null => field(n, "operator")?.text ?? null;
+  // The module a `dot`'s left side names, fully qualified; null when it isn't a module
+  // (a variable receiver, a map access, an erlang atom).
+  const receiverOf = (left: TsNode): string | null => {
+    if (left.type === "alias") return expand(left.text);
+    if (left.type === "identifier" && left.text === "__MODULE__") return cur().fqn;
+    if (left.type === "dot") {
+      const l = field(left, "left"), r = field(left, "right");
+      const fqn = cur().fqn;
+      const isSelf = l?.type === "identifier" && l.text === "__MODULE__";
+      if (fqn && isSelf && r?.type === "alias") return `${fqn}.${r.text}`;
+    }
+    return null;
+  };
+  const recordAlias = (args: TsNode): void => {
+    let asName: string | null = null;
+    const kw = kids(args).find((c) => c.type === "keywords");
+    if (kw) {
+      for (const pair of kids(kw)) {
+        const [k, v] = kids(pair);
+        if (k?.text.trim() === "as:" && v?.type === "alias") asName = v.text;
+      }
+    }
+    const first = kids(args)[0];
+    if (!first) return;
+    if (first.type === "alias") {
+      const segs = first.text.split(".");
+      cur().aliases.set(asName ?? segs[segs.length - 1], expand(first.text));
+      return;
+    }
+    if (first.type === "dot") {
+      // alias A.B.{C, D}  /  alias __MODULE__.{C, D}
+      const l = field(first, "left"), r = field(first, "right");
+      const base =
+        l?.type === "alias" ? expand(l.text)
+        : l?.type === "identifier" && l.text === "__MODULE__" ? cur().fqn
+        : null;
+      if (!base || r?.type !== "tuple") return;
+      for (const a of kids(r)) {
+        if (a.type !== "alias") continue;
+        const segs = a.text.split(".");
+        cur().aliases.set(segs[segs.length - 1], `${base}.${a.text}`);
+      }
+    }
+  };
+  // Parameter count of a `def` head; null when a default (`\\`) makes the arity a range.
+  const arityOf = (args: TsNode | null): number | null => {
+    let sig: TsNode | null = args ? (kids(args)[0] ?? null) : null;
+    if (!sig) return null;
+    if (sig.type === "binary_operator" && opOf(sig) === "when") sig = field(sig, "left");
+    if (sig?.type === "identifier") return 0;
+    if (sig?.type !== "call") return null;
+    const ps = argsOf(sig);
+    if (!ps) return 0;
+    const params = kids(ps);
+    for (const p of params) if (p.type === "binary_operator" && opOf(p) === "\\\\") return null;
+    return params.length;
+  };
+  const visit = (n: TsNode): void => {
+    if (n.type === "call") {
+      const head = headOf(n);
+      const args = argsOf(n);
+      const firstArg = args ? (kids(args)[0] ?? null) : null;
+      if (head === "defmodule" && firstArg?.type === "alias") {
+        // `alias Shop.Payments` … `defmodule Payments.Gateway` defines Shop.Payments.Gateway:
+        // defmodule expands aliases in scope exactly like a remote call does.
+        const name = expand(firstArg.text);
+        const parent = cur().fqn;
+        // `defmodule Foo.Bar` inside `A` defines `A.Foo.Bar` and aliases `Foo` → `A.Foo`.
+        if (parent) cur().aliases.set(name.split(".")[0], `${parent}.${name.split(".")[0]}`);
+        const fqn = parent ? `${parent}.${name}` : name;
+        const md = defByStart.get(n.startIndex);
+        const mnode = md ? nodeById.get(md.id) : undefined;
+        if (mnode) mnode.fqn = fqn;
+        scopes.push({ fqn, aliases: new Map() });
+        for (const c of kids(n)) visit(c);
+        scopes.pop();
+        return;
+      }
+      if (head === "alias" && args) {
+        recordAlias(args);
+        return;
+      }
+      if (head && DEF_HEADS.has(head)) {
+        const d = defByStart.get(n.startIndex);
+        const node = d ? nodeById.get(d.id) : undefined;
+        const fqn = cur().fqn;
+        if (node && fqn) {
+          node.owner = fqn;
+          const ar = arityOf(args);
+          if (ar !== null) node.arity = ar;
+        }
+      }
+      const t = field(n, "target");
+      if (t?.type === "dot") {
+        const l = field(t, "left"), r = field(t, "right");
+        const recv = l && r?.type === "identifier" ? receiverOf(l) : null;
+        if (recv && r) {
+          let argCount = args ? kids(args).length : 0;
+          const p = n.parent;
+          const op = p?.type === "binary_operator" ? opOf(p) : null;
+          const rhs = op ? field(p, "right") : null;
+          // `&Mod.fun/2`: no call args, the arity is the `/ N` operand.
+          if (args && argCount === 0 && op === "/" && rhs?.type === "integer") argCount = Number(rhs.text);
+          // `x |> Mod.fun(a)` supplies one more argument than written.
+          if (op === "|>" && rhs?.startIndex === n.startIndex) argCount += 1;
+          const enc = enclosing(r.startIndex);
+          rawEdges.push({
+            source: enc ? enc.id : rel, relation: "calls", file: rel, name: r.text,
+            viaMember: true, recvType: recv, argCount,
+          });
+        }
+      }
+    }
+    for (const c of kids(n)) visit(c);
+  };
+  visit(root);
+}
+
 /** tags.scm path: @definition.<kind> → nodes, @reference.call/@reference.send →
  * bare-name call edges attributed to the innermost enclosing definition. */
 function tagsExtract(
@@ -634,8 +854,12 @@ function tagsExtract(
       defNameAt.add(cap.name.startIndex);
       mkDef(cap.name.text, KIND[defKey.slice("definition.".length)] ?? "function", defScope(cap[defKey], langName));
     }
-    if (("reference.call" in cap || "reference.send" in cap) && cap.name)
-      calls.push({ name: cap.name.text, at: cap.name.startIndex });
+    if (("reference.call" in cap || "reference.send" in cap) && cap.name) {
+      // Elixir remote call (`Mod.fun`): the bare `fun` is ambiguous repo-wide by
+      // construction; extractElixir re-emits it receiver-typed instead.
+      if (!(langName === "elixir" && cap.name.parent?.type === "dot"))
+        calls.push({ name: cap.name.text, at: cap.name.startIndex });
+    }
     // Structural references the grammar already marks: a supertype (extends), an
     // implemented interface, an object creation (`new Foo`), a module alias. Grammars
     // label these @reference.class/.interface/.implementation/.module — heterogeneous

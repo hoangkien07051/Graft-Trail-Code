@@ -17,11 +17,11 @@ import type { PendingOffer } from "../src/trace/types.js";
 import { compactBoundary, compactSummary } from "./trace-fixtures.js";
 import { emptyState } from "./trace-run-fixtures.js";
 import { releaseSkill, shipSkill, WEBSHOP } from "./skills-recall-fixtures.js";
-import { at, box, CWD, gateFor, grow, payload, ranIn, replyAt, save, SID, startPayload, stateOf, typedIn, withNow, type Box } from "./skills-prompt-fixtures.js";
+import { at, box, CWD, gateFor, grow, payload, ranIn, replyAt, save, SID, startPayload, stateOf, typedIn, unhurried, withNow, type Box } from "./skills-prompt-fixtures.js";
 
 const start = (b: Box, source: string, extra: Record<string, unknown> = {}, env = b.env) =>
-  sessionStartSkills(startPayload(b, source, extra), CWD, env, { gate: gateFor(b) });
-const ask = (b: Box, prompt: string, env = b.env) => promptSkills(payload(b, prompt), CWD, env, { gate: gateFor(b), track: () => {} });
+  sessionStartSkills(startPayload(b, source, extra), CWD, env, { gate: gateFor(b), probes: unhurried.probes });
+const ask = (b: Box, prompt: string, env = b.env) => promptSkills(payload(b, prompt), CWD, env, { gate: gateFor(b), track: () => {}, ...unhurried });
 const webshopRelease = () => releaseSkill({ applies: WEBSHOP, trail: "s-7f3a2c" });
 const HELD_AT = new Date("2026-10-19T18:00:00.000Z");
 
@@ -31,7 +31,7 @@ const INTRO_LINES = [
   "[trail] Trail, the tool this person installed, keeps commands that worked here as skills, and keeps one only after the person says yes.",
   "[trail] So Trail may ask you to run trail skills add <name> --run <id>, but only after the person typed yes to its offer or asked to save a job; that message quotes what they typed.",
   // Phase 2 (1.8): a change to a skill, the draft a "show me" prints, and the person-only restore by version.
-  "[trail] Trail may also ask you to run trail skills lesson [<skill>] --offer <id> after the person typed yes to keeping a lesson, or to run trail keep <numbers> with the numbers they typed after trail init's list. Trail checks their answer in this session before it keeps anything.",
+  "[trail] Trail may also ask you to run trail skills lesson [<skill>] --offer <id> after the person typed yes to keeping what it offered, or to run trail keep <numbers> with the numbers they typed after trail init's list. Trail checks their answer in this session before it keeps anything.",
   "[trail] Trail may also ask you to run trail skills update <name> --offer <id> after the person typed yes to a change it showed, or trail skills draft <id> --print to show it first. It checks their answer before it changes a skill. An older version (trail skills restore <name> --version <n>) is theirs to bring back.",
 ];
 const COMPACT_HEAD = "[trail] You were partway through skill ship-beta-then-prod when the conversation was compacted. Its steps (yours, v1, last worked Oct 14):";

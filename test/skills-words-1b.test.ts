@@ -3,9 +3,10 @@
  * src/skills/* and the skills hooks; this one adds 1b's copy outside them:
  * the wall catalog (WALL_COPY and each fix), the sure-fail deny, init's
  * screen, relay and keep words, the hooks b7 added (walls, the kept-at-start
- * notice) and the linked-folder refusal. The words are learnings, skills,
- * lessons, guardrails, preferences or decisions; never notes, rules, memory,
- * remember or workflows; no em dash. The copy constants are checked by value
+ * notice) and the linked-folder refusal. The words are learnings (a new one
+ * for what used to be a lesson), always follow and skills; never notes,
+ * rules, memory, remember or workflows; no em dash (test/vocabulary-units
+ * checks the old kind words stay out of the copy). The copy constants are checked by value
  * too, and anchors.ts and anchors-git.ts never start a process.
  */
 import { test } from "node:test";
@@ -39,6 +40,7 @@ function scope(): string[] {
 const EXEMPT: Array<{ file: string; starts: string; why: string }> = [
   { file: "src/init/howtos.ts", starts: "memory", why: "Claude Code's own folder name (~/.claude/projects/<key>/memory), a path part, never shown" },
   { file: "src/init/look-back-mine.ts", starts: "notes", why: "the personal folder's name on disk (repos/<key>/notes), a path part, never shown" },
+  { file: "src/init/first-todos.ts", starts: "notion-memory-*", why: "the names of Notion's own tools, kept from the first look at someone's todos, never shown" },
 ];
 
 function stringsOf(file: string, source: string): Array<{ line: number; text: string }> {

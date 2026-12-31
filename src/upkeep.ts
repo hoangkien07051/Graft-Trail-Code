@@ -25,14 +25,16 @@
  *   • Cursor/Codex  — MCP server boot (src/mcp/server.ts), and any CLI command
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { readJson, writeJsonAtomic, cacheDir } from './util/state.js';
+import { startBackgroundWorker } from './util/background-worker.js';
+import { homeFolderRefusal } from './init-guard.js';
 import { HOSTS, hostRelPath } from './hosts/registry.js';
 import { markersFor } from './hosts/sections.js';
-import { getNpmViewVersion, readCurrentVersion } from './cli-meta.js';
-import { brand } from './brand.js';
+import { channelOf, getNpmViewVersion, npmTags, readCurrentVersion } from './cli-meta.js';
+import { brand, PACKAGE_FOR } from './brand.js';
+import { compareReleases } from './claude/share-plugin.js';
 import { graftCliPath } from './claude/paths.js';
 
 /**
@@ -87,6 +89,8 @@ export interface UpdateCache {
   /** Epoch ms of the last *attempt* — written by the parent before it spawns the
    * fetch, so a repeatedly-failing fetch can't make every command spawn a child. */
   checkedAt: number;
+  /** The newest test version, read only while on one. Kept apart from `latest`, which older versions read too. */
+  test?: string | null;
 }
 
 /** Machine-global, not per-repo: "what's the latest graft" is one fact, and a
@@ -108,15 +112,24 @@ function writeUpdateCache(cache: UpdateCache, home?: string): void {
  * Runs in a detached child so nothing user-facing ever waits on the network.
  */
 export function refreshUpdateCache(home?: string, now = Date.now()): UpdateCache {
-  const res = getNpmViewVersion();
-  const cache: UpdateCache = { latest: res.ok ? (res.version ?? null) : null, checkedAt: now };
+  let cache: UpdateCache;
+  if (channelOf(runningVersion()) === 'test') {
+    const tags = npmTags(PACKAGE_FOR.trail);
+    cache = { latest: tags?.latest ?? null, test: tags?.test ?? null, checkedAt: now };
+  } else {
+    const res = getNpmViewVersion();
+    cache = { latest: res.ok ? (res.version ?? null) : null, checkedAt: now };
+  }
   writeUpdateCache(cache, home);
   return cache;
 }
 
-/** True when the cached answer is missing or older than the TTL. */
-export function needsRefresh(cache: UpdateCache | null, now = Date.now()): boolean {
-  return !cache || typeof cache.checkedAt !== 'number' || now - cache.checkedAt >= UPDATE_TTL_MS;
+/** Whether the answer says what the running version asks: one read on a release has no test version in it. */
+const answers = (cache: UpdateCache, current: string): boolean => cache.test !== undefined || channelOf(current) === 'latest';
+
+/** True when the cached answer is missing, older than the TTL, or read before a switch to test. */
+export function needsRefresh(cache: UpdateCache | null, now = Date.now(), current = runningVersion()): boolean {
+  return !cache || !answers(cache, current) || typeof cache.checkedAt !== 'number' || now - cache.checkedAt >= UPDATE_TTL_MS;
 }
 
 /**
@@ -135,24 +148,22 @@ export function maybeRefreshInBackground(
   const doNotTrack = env.DO_NOT_TRACK;
   if (doNotTrack !== undefined && doNotTrack !== '' && doNotTrack !== '0') return false;
   const cache = readUpdateCache(home);
-  if (!needsRefresh(cache, now)) return false;
-  writeUpdateCache({ latest: cache?.latest ?? null, checkedAt: now }, home);
-  try {
-    const child = spawn(process.execPath, [graftCliPath(), '_update-check'], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    child.unref();
-    return true;
-  } catch {
-    return false; // no spawn (sandbox, ENOMEM) — the nudge just uses the old cache
-  }
+  const current = runningVersion();
+  if (!needsRefresh(cache, now, current)) return false;
+  writeUpdateCache({ latest: cache?.latest ?? null, ...(channelOf(current) === 'test' && { test: cache?.test ?? null }), checkedAt: now }, home);
+  if (readUpdateCache(home)?.checkedAt !== now) return false;
+  return startBackgroundWorker([graftCliPath(), '_update-check']);
 }
 
 /** One line, or nothing. Nothing is the common case — don't spend context on
  * "you're up to date". */
-export function formatUpdateNudge(current: string, latest: string | null | undefined): string | null {
+export function formatUpdateNudge(current: string, latest: string | null | undefined, test?: string | null): string | null {
+  if (channelOf(current) === 'test') {
+    const newer = (v: string | null | undefined, than: string): v is string => Boolean(v) && compareReleases(v!, than) > 0;
+    if (newer(test, current) && (!latest || newer(test, latest))) return `⬆ trail ${current} → ${test} available: run \`trail use test\` (restart your agent after).`;
+    if (newer(latest, current)) return `⬆ trail ${current} → ${latest} available: run \`trail use latest\` (restart your agent after).`;
+    return null;
+  }
   if (!isNewer(latest, current)) return null;
   // `upgrade`, not a bare npm install: under graft it brings the trail command along.
   return `⬆ ${brand()} ${current} → ${latest} available: run \`${brand()} upgrade\` (restart your agent after).`;
@@ -181,6 +192,8 @@ export interface WiringOpts {
   hooks: boolean;
   /** false → skip Claude Code statusLine (`--no-statusline` / GRAFT_NO_STATUSLINE). */
   statusline: boolean;
+  /** `--agents auto`: the only hosts that write outside the repo (the agents installed when it ran). Absent → every wired host. */
+  laptop?: string[];
 }
 
 export const DEFAULT_WIRING_OPTS: WiringOpts = { global: true, mcp: true, hooks: true, statusline: true };
@@ -285,9 +298,18 @@ export function reconcileWiring(
     wired?: (repo: string) => string[];
     rewrite: (repo: string, hosts: string[], opts: WiringOpts, toTrail: boolean) => void;
     toTrail?: (repo: string) => boolean;
+    /** Overrides homedir() in tests. */
+    home?: string;
   },
 ): WiringRefresh | null {
   try {
+    // #829: user-scope agent wiring (~/.claude/helpers, ~/.claude/skills, the
+    // graft MCP entry) makes the home folder look like a wired repository, and
+    // a version-change upkeep would then refresh ~ — deleting user-scope
+    // helpers and skills and disabling the graft MCP server with nothing
+    // registered in its place. The home folder is not a repository; the same
+    // refusal `init` already gives, applied before anything is read or written.
+    if (homeFolderRefusal(repo, deps.home) !== null) return null;
     const stamp = readStamp(repo);
     const toTrail = deps.toTrail?.(repo) ?? false;
     if (stamp && stamp.version === current && !toTrail) return null;

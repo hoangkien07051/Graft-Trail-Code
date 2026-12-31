@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeGraftSettings } from '../src/claude/settings-merge.js';
+import { mergeGraftSettings, mergeGraftHooks } from '../src/claude/settings-merge.js';
 
 const SL = 'node "${CLAUDE_PROJECT_DIR:-.}/.claude/helpers/graft-statusline.cjs"';
 
@@ -17,15 +17,38 @@ test('empty settings gets the full Graft blocks', () => {
   // accumulator over the retrieval tools (Bash `graft …`, the graft_* MCP tools)
   // and the source-read tools (Read/Grep/Glob) it scores against.
   const savings = merged.hooks.PostToolUse[1];
-  assert.equal(savings.matcher, 'Bash|mcp__graft__|mcp__trail__|Read|Grep|Glob|Skill');
+  assert.equal(savings.matcher, '^(Bash|Read|Grep|Glob|Skill)$|^mcp__.+__(graft|trail)_');
   assert.ok(savings.hooks[0].command.includes('tool-savings'), 'savings hook wired');
-  assert.ok(merged.footerLinksRegexes.includes('graft/[\\w./-]+\\.md'));
+  assert.equal(merged.footerLinksRegexes, undefined);
   assert.deepEqual(warnings, []);
+});
+
+test('the tool-savings matcher is regex: MCP tools fire under any server key, native tools stay exact', () => {
+  const { merged } = mergeGraftSettings({});
+  const re = new RegExp(merged.hooks.PostToolUse[1].matcher);
+  const fired = [
+    'Bash', 'Read', 'Grep', 'Glob', 'Skill',
+    'mcp__trail__trail_find_code', 'mcp__graft__graft_find_code',
+    'mcp__trail-map__trail_find_code', 'mcp__plugin_pack_trail__trail_find_code',
+  ];
+  for (const t of fired) assert.match(t, re, `${t} should fire the tool-savings hook`);
+  // A plain-char matcher would be read as exact names; anchored regex keeps the
+  // native names from leaking onto near-misses once the value is a regex.
+  const quiet = ['BashOutput', 'ExitPlanMode', 'mcp__trail__', 'mcp__notes__remember'];
+  for (const t of quiet) assert.doesNotMatch(t, re, `${t} must not fire the tool-savings hook`);
 });
 
 test('foreign statusLine is preserved with a warning; Graft not forced in', () => {
   const { merged, warnings } = mergeGraftSettings({ statusLine: { type: 'command', command: 'my-bar.sh' } });
   assert.equal(merged.statusLine.command, 'my-bar.sh');
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /statusLine/);
+});
+
+test('user wrapper statusLine mentioning helper path is preserved as foreign', () => {
+  const customCmd = 'input=$(cat); printf "%s" "$input" | "$HOME/.claude/statusline.sh"; printf "%s" "$input" | node "${CLAUDE_PROJECT_DIR:-.}/.trail/statusline.cjs"';
+  const { merged, warnings } = mergeGraftSettings({ statusLine: { type: 'command', command: customCmd } });
+  assert.equal(merged.statusLine.command, customCmd);
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /statusLine/);
 });
@@ -93,8 +116,30 @@ test('re-running is idempotent (no duplicate Graft entries or footer)', () => {
   const twice = mergeGraftSettings(once).merged;
   assert.equal(twice.hooks.PostToolUse.length, 2); // post-edit + tool-savings, not duplicated
   assert.equal(twice.hooks.Stop.length, 1);
-  assert.equal(twice.footerLinksRegexes.filter((r: string) => r === 'graft/[\\w./-]+\\.md').length, 1);
+  assert.equal(twice.footerLinksRegexes, undefined);
 });
+
+for (const [scope, merge] of [
+  ['project', (settings: Record<string, any>) => mergeGraftSettings(settings).merged],
+  ['user', (settings: Record<string, any>) => mergeGraftHooks(settings, '/tmp/helpers').merged],
+] as const) {
+  test(`${scope} merge removes legacy graft footers and preserves foreign entries`, () => {
+    const foreign = { type: 'regex', pattern: 'docs/(.*)', url: 'https://example.test/docs/$1' };
+    const existing = {
+      footerLinksRegexes: ['graft/[\\w./-]+\\.md', 'graft/OLD-PATTERN\\.md', 'docs/.*', foreign],
+    };
+    const original = structuredClone(existing);
+    const once = merge(existing);
+    assert.deepEqual(once.footerLinksRegexes, ['docs/.*', foreign]);
+    assert.deepEqual(merge(once), once, 'refresh converges without a graft footer');
+    assert.deepEqual(existing, original, 'the input is not mutated');
+  });
+
+  test(`${scope} merge removes a graft-only footer key and never adds one`, () => {
+    assert.equal(merge({ footerLinksRegexes: ['graft/[\\w./-]+\\.md'] }).footerLinksRegexes, undefined);
+    assert.equal(merge({}).footerLinksRegexes, undefined);
+  });
+}
 
 test('foreign top-level keys survive', () => {
   const { merged } = mergeGraftSettings({ model: 'claude-sonnet-5', permissions: { allow: ['Bash(ls)'] } });

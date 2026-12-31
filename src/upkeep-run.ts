@@ -11,6 +11,7 @@ import { graftCliPath } from './claude/paths.js';
 import { repoWiredForTrail, setBrand, trailOnPath } from './brand.js';
 import { ensureRepoHome } from './notes/home.js';
 import { ensureRepoTrail } from './notes/repo-trail.js';
+import { keepPluginCurrent } from './claude/share-plugin.js';
 import {
   formatUpdateNudge,
   formatWiringRefresh,
@@ -55,12 +56,12 @@ function rewriteWiring(repo: string, hosts: string[], opts: WiringOpts, toTrail 
   // its `~/.claude` writes (hosts/claude-global.ts) are out-of-repo, and a user who
   // declined those at init time must keep declining them on every replay.
   if (hosts.includes('claude'))
-    runInit(repo, { build: false, cliPath: graftCliPath(), statusline: opts.statusline, global: opts.global, ...(toTrail ? { brand: 'trail' as const } : {}) });
+    runInit(repo, { build: false, cliPath: graftCliPath(), statusline: opts.statusline, global: opts.global && (!opts.laptop || opts.laptop.includes('claude')), ...(toTrail ? { brand: 'trail' as const } : {}) });
   // The other agents move with Claude Code: their graft-named files and
   // fenced blocks are replaced by trail's (see hosts/init.ts).
   const others = hosts.filter((h) => h !== 'claude');
   if (others.length)
-    runHostsInit(repo, { agents: others, global: opts.global, mcp: opts.mcp, hooks: opts.hooks, ...(toTrail ? { brand: 'trail' as const } : {}) });
+    runHostsInit(repo, { agents: others, global: opts.global, laptop: opts.laptop, mcp: opts.mcp, hooks: opts.hooks, refresh: true, ...(toTrail ? { brand: 'trail' as const } : {}) });
   // Past sessions are never read here: only `trail init`, where the person sees what was found and picks.
 }
 
@@ -94,8 +95,12 @@ export function runUpkeep(
     if (refreshLine) lines.push(refreshLine);
   } catch { /* fail-soft: wiring refresh is never worth breaking a session for */ }
   try {
+    keepPluginCurrent();
+  } catch { /* same */ }
+  try {
     if (opts.background !== false) maybeRefreshInBackground(opts.home);
-    const nudge = formatUpdateNudge(current, readUpdateCache(opts.home)?.latest);
+    const seen = readUpdateCache(opts.home);
+    const nudge = formatUpdateNudge(current, seen?.latest, seen?.test);
     if (nudge) lines.push(nudge);
   } catch { /* same */ }
   return { lines };

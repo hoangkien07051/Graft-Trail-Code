@@ -17,7 +17,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { matter } from "../util/front-matter.js";
 import { contextDirFor } from "../context/node-file.js";
-import { withSavings, savingsFor, savingsTurnNudge, type Savings } from "../context/savings.js";
+import { withSavings, savingsFor, savingsTurnNudge, groupDigits, type Savings } from "../context/savings.js";
 import { loadGraphCached, loadAskIndexCached } from "../graph/load.js";
 import {
   assertPrefixIndexed,
@@ -201,10 +201,10 @@ function loadCorpus(outDir: string): Corpus {
  * and land as the top hit (observed: an `ask` returning a `Test…` function first,
  * sending the agent to the wrong file). A multiplicative de-rank keeps tests in
  * the results (they still matter for "where are the tests") but below the real
- * definition. Covers Go (`_test.go`), JS/TS (`.test.` / `.spec.`), and test dirs. */
-export function isTestPath(path: string): boolean {
-  return /(^|\/)(tests?|__tests__|spec)\/|(_test|\.test|\.spec)\.[a-z]+$|(^|\/)(test_[^/]+|conftest)\.py$/i.test(path || "");
-}
+ * definition. The predicate lives in the search layer (grep.ts) so grep and
+ * callers share it (#425). */
+import { isTestPath } from "../search/grep.js";
+export { isTestPath };
 const TEST_RANK_PENALTY = 0.35;
 
 function score(
@@ -309,9 +309,12 @@ const OUTGOING_RELS: Relation[] = ["calls", "references", "imports", "implements
 
 /** Split a prose query into word-like tokens, keeping dots so a qualified name
  * ("Cache.get") or package-qualified name ("pkg.Fn") survives as one token —
- * `resolveSymbol`'s own suffix/last-segment matching handles the rest. */
+ * `resolveSymbol`'s own suffix/last-segment matching handles the rest.
+ * The separator is Unicode-aware (#432): an ASCII-only class silently dropped
+ * every non-Latin script, so a query that named a CJK symbol — or merely mixed
+ * scripts — lost its words before they could be tried. */
 function subjectWords(query: string): string[] {
-  return [...new Set(query.split(/[^A-Za-z0-9_.]+/).filter(Boolean))];
+  return [...new Set(query.split(/[^\p{L}\p{N}._]+/u).filter(Boolean))];
 }
 
 /** Resolve the query's structural subject via {@link resolveSymbol}, trying
@@ -349,6 +352,15 @@ function findSubjectNodes(query: string, graph: GraphV1, inPrefix?: string): { n
  * caller falls through to `lexical()` silently, same as before this fix. */
 type StructuralOutcome = { result: AskResult } | { fallthroughNote: string } | null;
 
+const STALE_SUMMARY_MARKER = "(summary may be out of date) ";
+
+function snippetForNode(node: NodeV1): string {
+  const summary = node.summary?.split("\n")[0].trim();
+  if (summary !== undefined)
+    return node.summary_state === "stale" ? STALE_SUMMARY_MARKER + summary : summary;
+  return node.signature ?? "";
+}
+
 function fallthroughNoteFor(subject: string): string {
   return (
     `structural index: no entries for '${subject}' — showing lexical matches; ` +
@@ -382,7 +394,7 @@ function structural(query: string, graph: GraphV1, limit: number, inPrefix?: str
       kind: outgoing ? "callee" : "caller",
       title: node ? node.name : other, // unresolved import target → raw module string
       pointer: node ? `${node.path}:${node.span}` : other,
-      snippet: node?.summary?.split("\n")[0].trim() ?? node?.signature ?? "",
+      snippet: node ? snippetForNode(node) : "",
       relation: e.relation,
       score: 1,
     });
@@ -421,6 +433,16 @@ const GRAPH_WEIGHT = 0.5;
  * genuinely central to the matched cluster, not incidentally reachable. This is
  * what surfaces the config/helper a task depends on but didn't name. */
 const RESCUE_FLOOR = 0.15;
+
+/** A doc with none of the query's terms. Shared and never written to. */
+const NO_TERMS = new Map<string, number>();
+
+/** Sum of a token→count bag's counts: a document's field length. */
+function bagLength(bag: Iterable<[string, number]>): number {
+  let s = 0;
+  for (const [, c] of bag) s += c;
+  return s;
+}
 
 /** Term presence with plural folding — "packs" finds "pack" and vice versa, so
  * a natural-language plural doesn't read as a miss against identifier tokens. */
@@ -559,23 +581,36 @@ function lexical(
   // (idf, avgdl, candidates, the per-scope partition below) then naturally
   // reflects only the filtered set with no other code needing to know about it.
   const graphNodes = inPrefix ? (graph?.nodes ?? []).filter((n) => pathUnderPrefix(n.path, inPrefix)) : (graph?.nodes ?? []);
+  // Scoring only ever looks a node's bags up by query term (`hasTerm`'s plural
+  // forms included), so a sidecar doc keeps just those terms, plus its body
+  // length for BM25. Copying every bag whole made ~263k Maps of ~5.8M entries
+  // per query on an 88k-node repo (assign): most of a 1.1 GB query. `--in`
+  // keeps whole bags, since its idf is computed from them below.
+  const lookedUp = new Set<string>();
+  for (const t of q.keys()) {
+    lookedUp.add(t);
+    lookedUp.add(`${t}s`);
+    if (t.endsWith("s")) lookedUp.add(t.slice(0, -1));
+  }
+  const bag = (pairs: [string, number][]): Map<string, number> => {
+    if (inPrefix) return new Map(pairs);
+    let m: Map<string, number> | undefined;
+    for (const [t, c] of pairs) if (lookedUp.has(t)) (m ??= new Map()).set(t, c);
+    return m ?? NO_TERMS;
+  };
   const symbolDocs = graphNodes.map((n) => {
     const d = docById?.get(n.id);
-    if (d) return { n, name: new Map(d.name), path: new Map(d.path), body: new Map(d.body) };
-    return {
-      n,
-      name: counts(tokenize(n.name)),
-      path: counts(tokenize(n.path)),
-      // The body (indexed at build) joins the signature + summary as the low-weight
-      // body field, so a term that appears only in the code — not the name/signature
-      // — still makes the node findable. IDF (from these same bags) keeps a word
-      // common across many bodies from dominating. `body_text` is absent on every
-      // node loaded from a wiring.json written after the slim-serialization change
-      // (it's stripped there — see `write.ts`) as well as on file nodes and
-      // pre-body_text graphs; `?? ""` degrades gracefully to signature+summary
-      // only, it never crashes on the missing field.
-      body: counts(tokenize(`${n.signature ?? ""} ${n.summary ?? ""} ${n.body_text ?? ""}`)),
-    };
+    if (d) return { n, name: bag(d.name), path: bag(d.path), body: bag(d.body), bodyLen: bagLength(d.body) };
+    // The body (indexed at build) joins the signature + summary as the low-weight
+    // body field, so a term that appears only in the code — not the name/signature
+    // — still makes the node findable. IDF (from these same bags) keeps a word
+    // common across many bodies from dominating. `body_text` is absent on every
+    // node loaded from a wiring.json written after the slim-serialization change
+    // (it's stripped there — see `write.ts`) as well as on file nodes and
+    // pre-body_text graphs; `?? ""` degrades gracefully to signature+summary
+    // only, it never crashes on the missing field.
+    const body = counts(tokenize(`${n.signature ?? ""} ${n.summary ?? ""} ${n.body_text ?? ""}`));
+    return { n, name: counts(tokenize(n.name)), path: counts(tokenize(n.path)), body, bodyLen: bagLength(body) };
   });
 
   const conceptBags = conceptDocs.map((d) => new Set([...d.name.keys(), ...d.body.keys()]));
@@ -634,11 +669,6 @@ function lexical(
 
   // ── Symbols (wiring graph): lexical score per node, keyed by id ──
   const byId = new Map((graph?.nodes ?? []).map((n) => [n.id, n]));
-  const bodyLen = (m: Map<string, number>) => {
-    let s = 0;
-    for (const v of m.values()) s += v;
-    return s;
-  };
   const docsById = new Map(symbolDocs.map((d) => [d.n.id, d]));
   const symbolHits: AskHit[] = [];
   const baselineSymbolHits: AskHit[] = [];
@@ -654,7 +684,7 @@ function lexical(
       kind: "symbol",
       title: `${n.name} · ${n.kind}`,
       pointer: n.kind === "file" ? n.path : `${n.path}:${n.span}`,
-      snippet: n.summary?.split("\n")[0].trim() ?? n.signature ?? "",
+      snippet: snippetForNode(n),
       score: hitScore,
       ...(scope === undefined ? {} : { scope }),
     };
@@ -683,7 +713,7 @@ function lexical(
   const avgBodyLen = askIndex && !inPrefix
     ? askIndex.avgBodyLen
     : symbolDocs.length
-      ? symbolDocs.reduce((a, d) => a + bodyLen(d.body), 0) / symbolDocs.length
+      ? symbolDocs.reduce((a, d) => a + d.bodyLen, 0) / symbolDocs.length
       : 0;
   // Populated only for bounded file ranking. The baseline path pays no allocation
   // or matched-term tracking cost, and their scalar lexical path remains exact.
@@ -733,12 +763,12 @@ function lexical(
           // combined order had to fall back on rank. Only the PARTITION is
           // per-scope now; the statistics are global.
           const out = new Map<string, number>();
-          for (const { n, name, path, body } of docs) {
+          for (const { n, name, path, body, bodyLen } of docs) {
             const factor = testFactor(n.path);
             const total =
               (score(q, name, idf) * 3 +
                 score(q, path, idf) * 2 +
-                bm25(q, body, idf, bodyLen(body), avgBodyLen)) *
+                bm25(q, body, idf, bodyLen, avgBodyLen)) *
               factor;
             if (total > 0) {
               out.set(n.id, total);
@@ -914,14 +944,14 @@ function lexical(
   // now defined once above and shared with the multi-scope branch.
   const lex = new Map<string, number>(); // node id → lexical score (>0 only)
   let maxLex = 0;
-  for (const { n, name, path, body } of symbolDocs) {
+  for (const { n, name, path, body, bodyLen } of symbolDocs) {
     // Name and path are short identifiers → plain idf-weighted overlap; the body
     // is length-normalized via BM25 so long definitions don't win on bulk.
     const factor = testFactor(n.path);
     const total =
       (score(q, name, idf) * 3 +
         score(q, path, idf) * 2 +
-        bm25(q, body, idf, bodyLen(body), avgBodyLen)) *
+        bm25(q, body, idf, bodyLen, avgBodyLen)) *
       factor;
     if (total > 0) {
       lex.set(n.id, total);
@@ -1271,15 +1301,16 @@ function sliceSpan(root: string, path: string, from: number, to: number): string
 }
 
 /** Attach inlined source to every hit whose pointer is a real `path:span`.
- * Crux-first: when the graph carries an LLM-chosen crux for the hit's node and
- * `full` is off, inline that ≤8-line excerpt (with an escalation marker) rather
- * than the whole definition — most hits only need the decision point, and the
- * marker tells the agent exactly how to get the rest when this one doesn't. */
+ * Crux-first: when the graph carries a ready LLM-chosen crux for the hit's node
+ * and `full` is off, inline that ≤8-line excerpt (with an escalation marker)
+ * rather than the whole definition — most hits only need the decision point, and
+ * the marker tells the agent exactly how to get the rest when this one doesn't. */
 function inlineSource(root: string, hits: AskHit[], graph: GraphV1 | null, full: boolean): void {
   const cruxByPointer = new Map<string, string>();
   if (!full && graph) {
     for (const n of graph.nodes)
-      if (n.crux?.code) cruxByPointer.set(`${n.path}:${n.span}`, n.crux.code);
+      if (n.summary_state === "ready" && n.crux?.code)
+        cruxByPointer.set(`${n.path}:${n.span}`, n.crux.code);
   }
   for (const h of hits) {
     const s = parseSpan(h.pointer);
@@ -1577,9 +1608,9 @@ function askSavingsLine(r: AskResult, body: string): string {
   const base = toTokens(r.saved.baselineChars);
   const pct = Math.round((saved / base) * 100);
   return (
-    `${tag()} tokens saved ≈ ${saved.toLocaleString()} (${pct}%) — this pack ≈ ` +
-    `${pack.toLocaleString()} tok vs reading the ${r.saved.files} source file(s) whole ≈ ` +
-    `${base.toLocaleString()} tok. Estimate (baseline = those files read in full).` +
+    `${tag()} tokens saved ≈ ${groupDigits(saved)} (${pct}%) — this pack ≈ ` +
+    `${groupDigits(pack)} tok vs reading the ${r.saved.files} source file(s) whole ≈ ` +
+    `${groupDigits(base)} tok. Estimate (baseline = those files read in full).` +
     savingsTurnNudge(saved)
   );
 }

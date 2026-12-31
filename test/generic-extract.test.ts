@@ -48,8 +48,23 @@ test("genericLangOf routes .rs to the breadth tier (and not depth-tier extension
   assert.equal(genericLangOf("src/main.rs")?.name, "rust");
   assert.equal(genericLangOf("src/init.lua")?.name, "lua");
   assert.equal(genericLangOf("src/app.gleam")?.name, "gleam");
+  assert.equal(genericLangOf("src/DRM.jl")?.name, "julia");
   assert.equal(genericLangOf("src/app.ts"), null); // depth tier owns .ts
   assert.equal(genericLangOf("README.md"), null);
+});
+
+test("an MQL5 project contributes definitions and local include and call edges", async (t) => {
+  const repo = mkdtempSync(join(tmpdir(), "trail-mql5-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  writeFileSync(join(repo, "Example.mq5"), '#property strict\n#include "Checks.mqh"\ninput int Period = 14;\nint OnInit() { return checkReady(); }\n');
+  writeFileSync(join(repo, "Checks.mqh"), Buffer.from('\uFEFFenum Ready { No, Yes };\nint checkReady() { return Yes; }\n', "utf16le"));
+
+  const built = await buildGraph(repo);
+  const graph = readGraph(wiringPath(built.contextDir));
+  assert.ok(graph?.nodes.some((node) => node.id === "Example.mq5#OnInit"));
+  assert.ok(graph?.nodes.some((node) => node.id === "Checks.mqh#checkReady"));
+  assert.ok(graph?.edges.some((edge) => edge.source === "Example.mq5" && edge.relation === "imports" && edge.target === "Checks.mqh"));
+  assert.ok(graph?.edges.some((edge) => edge.source === "Example.mq5#OnInit" && edge.relation === "calls" && edge.target === "Checks.mqh#checkReady"));
 });
 
 test("extractGeneric emits nodes + bare-name call edges for Rust (no rust-specific code)", async () => {
@@ -126,6 +141,16 @@ const SNIPPETS: Array<{ lang: string; file: string; src: string; defs: string[];
     defs: ["function:assigned", "function:draw", "function:helper", "function:launch", "method:run"], call: ["launch", "run"],
   },
   {
+    // Julia: long-form `function f(x) ... end`, short-form `f(x) = ...`, a
+    // qualified `Base.show(...)` method (last path segment), a `where` clause,
+    // a macro-annotated one-liner (`@inline`), structs / abstract types with a
+    // supertype, and `const`. A call on the LEFT of `=` is a definition; on the
+    // right it is a reference.
+    lang: "julia", file: "a.jl",
+    src: `module Foo\nabstract type AbstractModel end\nstruct Bar{T} <: AbstractModel\n  x::T\nend\nconst K = 3\nfunction fit(m::Bar, y)\n  helper(y) .+ K\nend\nhelper(y) = sum(y)\nBase.show(io::IO, b::Bar) = print(io, "Bar")\nf(x::T) where {T} = x\n@inline g(x) = f(x)\nend\n`,
+    defs: ["constant:K", "function:f", "function:fit", "function:g", "function:helper", "function:show", "module:Foo", "struct:Bar", "type:AbstractModel"], call: ["fit", "helper"],
+  },
+  {
     // Nix: a binding whose value is a lambda (let-bound or attrset field) becomes
     // a function def; a non-function binding (`version`) is not emitted, and an
     // application of one binding by another resolves as a call.
@@ -149,6 +174,15 @@ pub fn run() { helper() }
 `,
     defs: ["constant:limit", "function:Ready", "function:helper", "function:run", "type:State"],
     call: ["run", "helper"],
+  },
+  {
+    // PowerShell: function/filter statements name via the function_name leaf
+    // token; bare command invocations (cmdlets, script functions) are calls.
+    // Bodies must put statements on their own lines — single-line
+    // `function f { param($x) ... }` hits a grammar ERROR region.
+    lang: "powershell", file: "a.ps1",
+    src: `function Get-Greeting {\n    param([string]$Name)\n    return "hi $Name"\n}\n\nfunction Show-All {\n    Get-Greeting -Name "world"\n}\n`,
+    defs: ["function:Get-Greeting", "function:Show-All"], call: ["Show-All", "Get-Greeting"],
   },
 ];
 
@@ -632,6 +666,53 @@ test("Dart file-level skeleton lists the API, not function-body locals (#134)", 
   );
 });
 
+// #293 remainder: .glsl is in tree-sitter-wasm; no tags.scm, so the walker
+// fallback must still mint struct/function symbols so skeleton is not empty.
+// .gd is #299 — do not register gdscript here.
+const GLSL = `struct Probe {
+  vec3 origin;
+  float radius;
+};
+
+float march(vec3 p) {
+  return length(p);
+}
+
+void main() {
+  float d = march(vec3(0.0));
+}
+`;
+
+test("genericLangOf routes .glsl to the breadth tier (#293)", () => {
+  assert.equal(genericLangOf("shaders/cell.glsl")?.name, "glsl");
+});
+
+test("GLSL struct and functions become symbols without a tags query (#293)", async () => {
+  await warmGenericGrammars(["glsl"]);
+  assert.ok(isWarm("glsl"), "glsl grammar should warm");
+  const { nodes, rawEdges } = extractGeneric("shaders/cell.glsl", GLSL, "glsl");
+  const symbols = nodes.filter((n) => n.kind !== "file");
+  const byName = new Map(symbols.map((n) => [n.name, n]));
+
+  assert.equal(byName.get("Probe")?.kind, "struct", "Probe is a struct");
+  assert.equal(byName.get("march")?.kind, "function", "march is a function");
+  assert.equal(byName.get("main")?.kind, "function", "main is a function");
+  assert.equal(rawEdges.length, 0, "no tags.scm → symbols only, no call edges");
+});
+
+test("GLSL file-level skeleton lists the shader API (#293)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "graft-glsl-"));
+  mkdirSync(join(dir, "shaders"));
+  writeFileSync(join(dir, "shaders", "cell.glsl"), GLSL);
+
+  await buildGraph(dir, { reuse: false });
+  const r = skeleton(dir, "shaders/cell.glsl");
+  const names = r.entries.map((e) => e.name);
+  for (const want of ["Probe", "march", "main"]) {
+    assert.ok(names.includes(want), `skeleton includes ${want} (got ${names.join(", ")})`);
+  }
+});
+
 // #139: tree-sitter-wasm 1.1.4's PHP grammar throws `memory access out of bounds`
 // on heredoc/nowdoc, and extractGeneric swallows that into a file-only result.
 // PHP is depth-tier now (.php is not claimed by the breadth registry), so this
@@ -681,10 +762,12 @@ function namedOfType(root: TsNode, type: string): string[] {
 async function assertPhpWasmExtractsClassAndMethods(source: string, className: string, label: string): Promise<void> {
   const language = await loadWasmLanguage("php");
   assert.ok(language, "tree-sitter-wasm must ship a php grammar");
-  const root = parseWasm(language, source);
-  assert.ok(root, `${label}: PHP wasm parse must not crash (1.1.4 threw on heredoc/nowdoc)`);
-  const classes = namedOfType(root, "class_declaration");
-  const methods = namedOfType(root, "method_declaration");
+  const found = parseWasm(language, source, (root) => ({
+    classes: namedOfType(root, "class_declaration"),
+    methods: namedOfType(root, "method_declaration"),
+  }));
+  assert.ok(found, `${label}: PHP wasm parse must not crash (1.1.4 threw on heredoc/nowdoc)`);
+  const { classes, methods } = found;
   assert.ok(classes.includes(className), `${label}: expected class ${className}, got: ${classes.join(", ") || "(none)"}`);
   assert.ok(methods.includes("sql"), `${label}: expected method sql, got: ${methods.join(", ") || "(none)"}`);
   assert.ok(methods.includes("other"), `${label}: expected method other, got: ${methods.join(", ") || "(none)"}`);
@@ -745,10 +828,11 @@ test("a throwing grammar is a per-file build error, cached as a failure (#139)",
     assert.ok(g, "graph built");
     assert.ok(!g!.nodes.some((n) => n.path === "lib.rs"), "failed file has no file node");
 
-    // The extract cache must remember the failure, not an empty success: an
-    // incremental rebuild of the unchanged file replays the error.
+    // The extract cache must remember the failure, not an empty success. An
+    // entry carrying an error is re-parsed rather than replayed (#312), so the
+    // still-throwing grammar reports the error again on the incremental rebuild.
     const second = await buildGraph(dir, { reuse: true });
-    assert.equal(second.parsed, 0, "unchanged file is not re-parsed");
+    assert.equal(second.parsed, 1, "a cached failure is re-parsed, not replayed (#312)");
     assert.equal(second.errors.length, 1, `error replayed (got: ${second.errors.join("; ")})`);
     assert.match(second.errors[0], /rust grammar threw/);
   } finally {

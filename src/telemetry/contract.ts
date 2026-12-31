@@ -21,6 +21,11 @@
  * (or a suspicious user, since the repo is public) reads to verify the claim.
  */
 
+/** Init's own kinds as `cold_start` counts them: skill, guardrail (always follow), preference (learning). */
+export const INIT_KINDS = ['skills', 'always_follow', 'learnings'] as const;
+/** An exact count up to init's 5 items, then one label. */
+const SMALL_COUNTS = ['0', '1', '2', '3', '4', '5', '6+'] as const;
+
 /* -------------------------------------------------------------------------- */
 /* the event → allowed-property-keys map                                      */
 /* -------------------------------------------------------------------------- */
@@ -42,15 +47,19 @@ export const EVENTS: Record<string, ReadonlySet<string>> = {
    *  `install`, the gap between the two is the top of the funnel. */
   first_run: new Set<string>(),
   /** `graft init` completed. Tells us which agents people actually wire, and
-   *  how many decline telemetry at the picker. */
-  init_completed: new Set<string>(['agents', 'consent']),
+   *  how many decline telemetry at the picker. `statusline` says whose status
+   *  line Claude Code shows in the repo afterwards: trail's, the one the person
+   *  or their team already had, or none (`--no-statusline`). `scope`: who trail is for in
+   *  the repo (`just_me`/`team`, or `unasked` when nobody chose). */
+  init_completed: new Set<string>(['agents', 'consent', 'statusline', 'scope']),
   /** A build finished. The activation event — an install that never reaches one
-   *  of these is the funnel leak we most want to see. */
-  build_completed: new Set<string>(['files_bucket', 'langs', 'mode', 'duration_bucket', 'incremental']),
+   *  of these is the funnel leak we most want to see. `overlap`: another build or
+   *  sync of the same map was already running when this one started. */
+  build_completed: new Set<string>(['files_bucket', 'langs', 'mode', 'duration_bucket', 'incremental', 'overlap']),
   /** A build threw. `stage`/`code` are enums; the message never travels. */
   build_failed: new Set<string>(['stage', 'code']),
   /** One query, from any surface. The DAU backbone and the dead-command detector. */
-  query: new Set<string>(['command', 'surface', 'hit', 'notes']),
+  query: new Set<string>(['command', 'surface', 'hit', 'notes', 'stale']),
   /** A trail command handing the agent a sign-in link to pass on. Queued the
    *  moment the link is printed, so a sign-in somebody walked away from is still
    *  counted — the settle below never fires for those. */
@@ -59,10 +68,17 @@ export const EVENTS: Record<string, ReadonlySet<string>> = {
    *  signup failed travels as a category and never as the error's own words. */
   brain_signup_settled: new Set<string>(['outcome', 'mode', 'duration_bucket']),
   /** `trail note` saved a session note (into `~/.trail/`). Whether it carries
-   *  a cost, and how many files it is about, as a bucket. The title, the text
+   *  a cost, and how many files it is about, as a bucket, and whether it went
+   *  into the learning this session already saved (`into`). The title, the text
    *  and the paths never travel. The supply side of the notes loop; the
    *  `notes` property on `query` is the demand side. */
-  note_saved: new Set<string>(['has_cost', 'touches_bucket', 'scope']),
+  note_saved: new Set<string>(['has_cost', 'touches_bucket', 'scope', 'into']),
+  /** The Stop hook asked the agent to save a learning, read on the stop after:
+   *  the sign that raised it (`kind`), and whether a learning was saved in
+   *  answer (`saved`: in the repo, just for the person, or not). The share of
+   *  `kind=corrected` asks with a learning saved is how many corrections
+   *  become learnings. The transcript and the learning never travel. */
+  note_asked: new Set<string>(['kind', 'saved', 'form']),
   /** Once a day per repo, from the session-start hook, for a repo trail runs
    *  in: whether `.trail/` is committed there, how many learnings it holds,
    *  as a bucket, and whether this machine shares it with a workspace. With
@@ -74,14 +90,21 @@ export const EVENTS: Record<string, ReadonlySet<string>> = {
    *  buckets, and whether it's the clone's first look. Committed learnings
    *  are trail's activation. Paths and titles never travel. */
   learnings_committed: new Set<string>(['added_bucket', 'total_bucket', 'first_look']),
+  /** Once a session at most: a reply that credited a learning asked "did it
+   *  help? yes/no", and the person's next prompt answered (`none` when it moved
+   *  on, or the session closed unanswered). The vote and the learning's id; the
+   *  prompt never travels. */
+  learning_rated: new Set<string>(['vote', 'learning_id']),
   /** `trail init` read the repo's past Claude sessions, the review comments
    *  on its merged PRs, or Claude Code's memory notes of it (`source`), for
    *  learnings: how it went, how many sessions or reviewed PRs there were,
    *  findings offered and saved, how many were left out for naming no code
    *  (`filtered`), and how many of those offered and saved were the team's,
-   *  as buckets, how long it took, and the model. The messages, the comments,
-   *  the notes and the findings never travel. */
-  cold_start: new Set<string>(['source', 'outcome', 'sessions_bucket', 'reviews_bucket', 'offered_bucket', 'filtered_bucket', 'picked_bucket', 'team_offered_bucket', 'team_picked_bucket', 'duration_bucket', 'model']),
+   *  as buckets, how long it took, and the model. The look-back's own items
+   *  offered (shown or relayed) and kept, by kind, as exact counts (init shows
+   *  at most 5). The messages, the comments, the notes and the findings never travel. */
+  cold_start: new Set<string>(['source', 'outcome', 'sessions_bucket', 'reviews_bucket', 'offered_bucket', 'filtered_bucket', 'picked_bucket', 'team_offered_bucket', 'team_picked_bucket', 'duration_bucket', 'model',
+    ...INIT_KINDS.flatMap((k) => [`offered_${k}`, `kept_${k}`])]),
   /** One closed agent session, summarised. `graft_reads` vs `source_reads` is
    *  the single number that says whether an agent prefers graft to grep; the two
    *  `*_turns` buckets are the follow-up question — of the turns that used graft,
@@ -90,6 +113,10 @@ export const EVENTS: Record<string, ReadonlySet<string>> = {
     'graft_reads_bucket', 'source_reads_bucket', 'saved_tokens_bucket',
     'graft_turns_bucket', 'reported_turns_bucket',
   ]),
+
+  /** A Claude Code session was shared as a link, and the person closed one. Nothing about it: no topic, name, link or content. */
+  share_started: new Set<string>(),
+  share_closed: new Set<string>(),
 
   /* Learned skills (spec section 20). Every value is a member of a closed set
    * in {@link VALUES}; a skill's name, its steps, a command, a prompt, a lesson
@@ -117,6 +144,16 @@ export const EVENTS: Record<string, ReadonlySet<string>> = {
   guardrail: new Set<string>(['class', 'outcome']),
   /** A failing command matched a known wall: which one, and whether the person had kept a lesson for it. */
   wall_hit: new Set<string>(['class', 'had_lesson']),
+  /** After an edit, the agent was told a pushed branch, a teammate's or the
+   *  person's own other one, changes the same function: whether GitHub lists
+   *  an open pull request for it, and whose it is. */
+  overlap_warned: new Set<string>(['pr', 'whose']),
+  /** Later that session, the person's prompt named that teammate or branch. */
+  overlap_acted: new Set<string>(['pr', 'whose']),
+  /** Learnings reached the agent because it opened, edited or named a file
+   *  they list: how, and whether the file was a worktree's copy while the
+   *  session's project is the main checkout. */
+  learnings_on_touch: new Set<string>(['via', 'worktree']),
   /** How long one hook took, as a bucket: which hook. */
   hook_ms: new Set<string>(['event', 'bucket']),
 };
@@ -131,6 +168,14 @@ export const HOOK_MS_BUCKETS = ['<50ms', '50-100ms', '100-300ms', '300ms-1s', '1
  * for it. Every key of the skills events is listed here.
  */
 export const VALUES: Record<string, Record<string, ReadonlySet<string>>> = {
+  learning_rated: { vote: new Set(['up', 'down', 'none']) },
+  init_completed: { statusline: new Set(['trail', 'theirs', 'off']), scope: new Set(['just_me', 'team', 'unasked']) },
+  cold_start: Object.fromEntries(INIT_KINDS.flatMap((k) => [`offered_${k}`, `kept_${k}`]).map((key) => [key, new Set(SMALL_COUNTS)])),
+  note_asked: {
+    kind: new Set(['fixed', 'corrected', 'undone', 'chose', 'overrode', 'shipped', 'explored']),
+    saved: new Set(['repo', 'personal', 'no']),
+    form: new Set(['block', 'feedback']),
+  },
   skill_offered: { moment: new Set(['asked', 'repeated', 'repaired', 'correction', 'update', 'drift', 'retire', 'promote']) },
   skill_answer: { answer: new Set(['yes', 'no', 'show', 'none', 'off', 'retire']) },
   skill_changed: { op: new Set(['update', 'extend', 'split', 'replace', 'retire', 'adopted', 'restore-version']) },
@@ -140,22 +185,31 @@ export const VALUES: Record<string, Record<string, ReadonlySet<string>>> = {
   team_pull: { outcome: new Set(['updated', 'unchanged', 'diverged', 'failed']) },
   skill_used: { outcome: new Set(['checked', 'failed', 'unchecked']) },
   skill_stale: { reason: new Set(['failed', 'corrected', 'missing', 'unused', 'unfollowed']) },
+  learnings_on_touch: { via: new Set(['read', 'edit', 'command']), worktree: new Set(['true', 'false']) },
   guardrail: {
     class: new Set(['no-timeout', 'prod-after-beta']),
     outcome: new Set(['hint', 'ask', 'deny', 'sure-fail', 'avoided']),
   },
+  overlap_warned: { pr: new Set(['open', 'none', 'unknown']), whose: new Set(['mine', 'teammate']) },
+  overlap_acted: { pr: new Set(['open', 'none', 'unknown']), whose: new Set(['mine', 'teammate']) },
   wall_hit: {
     class: new Set(['timeout-missing', 'zsh-no-match', 'git-https-auth', 'docker-rootless', 'npm-e401-eotp', 'claude-not-logged-in', 'enospc']),
     had_lesson: new Set(['true', 'false']),
   },
   hook_ms: {
-    event: new Set(['session-start', 'prompt', 'pre-bash', 'tool-savings', 'post-bash', 'post-bash-fail', 'post-edit', 'post-edit-sync', 'stop']),
+    event: new Set(['session-start', 'prompt', 'pre-bash', 'pre-edit', 'tool-savings', 'post-bash', 'post-bash-fail', 'post-edit', 'post-edit-sync', 'stop']),
     bucket: new Set(HOOK_MS_BUCKETS),
   },
 };
 
-/** Whether `value` may go under `key` of `event`: always, unless {@link VALUES} fixes the key's values. */
+/** Keys whose values are ids of one fixed shape: a learning's id is `l-` and hex, as in its file, never its title. */
+export const SHAPES: Record<string, Record<string, RegExp>> = {
+  learning_rated: { learning_id: /^l-[0-9a-f]{6,16}$/ },
+};
+
+/** Whether `value` may go under `key` of `event`: always, unless {@link VALUES} fixes the key's values or {@link SHAPES} its shape. */
 export function allowedValue(event: string, key: string, value: string): boolean {
+  if (Object.hasOwn(SHAPES, event) && Object.hasOwn(SHAPES[event]!, key)) return SHAPES[event]![key]!.test(value);
   if (!Object.hasOwn(VALUES, event)) return true;
   const keys = VALUES[event]!;
   return !Object.hasOwn(keys, key) || keys[key]!.has(value);
@@ -181,9 +235,11 @@ export const COMMON_KEYS = [
  *  queries on the user's behalf without them typing a command. */
 export type Surface = 'cli' | 'mcp' | 'hook';
 
-/** Which editor/agent graft is running under. Derived from the surface and the
- *  wiring on disk — never from a hostname, a username, or an env var's value. */
-export type AgentHost = 'claude-code' | 'cursor' | 'copilot' | 'mcp' | 'cli';
+/** Which editor/agent graft is running under. Derived from the surface, the
+ *  hook payload and the wiring on disk — never from a hostname, a username, or
+ *  an env var's value beyond matching one fixed name. `claude-desktop` is
+ *  Claude Code inside the Claude desktop app's Code tab. */
+export type AgentHost = 'claude-code' | 'claude-desktop' | 'codex' | 'cursor' | 'copilot' | 'mcp' | 'cli';
 
 /**
  * The commands worth counting. A command absent here is simply not reported —
@@ -291,6 +347,13 @@ export function countBucket(n: number): string {
   if (n < 50) return '20-49';
   if (n < 200) return '50-199';
   return '200+';
+}
+
+/** `{prefix}_skills`, `{prefix}_always_follow`, `{prefix}_learnings`: how many of each kind, exact to 5. */
+export function initKindCounts(prefix: 'offered' | 'kept', items: ReadonlyArray<{ kind: string }>): Record<string, string> {
+  const n = (kind: string) => items.filter((i) => i.kind === kind).length;
+  const small = (c: number) => (c > 5 ? '6+' : String(c));
+  return { [`${prefix}_skills`]: small(n('skill')), [`${prefix}_always_follow`]: small(n('guardrail')), [`${prefix}_learnings`]: small(n('preference')) };
 }
 
 /** One hook's wall-clock. The budgets are 50 ms (PreToolUse) and 300 ms (the

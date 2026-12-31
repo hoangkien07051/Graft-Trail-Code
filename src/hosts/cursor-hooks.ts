@@ -21,9 +21,10 @@
  *     double-counted against `afterMCPExecution`.
  *   - `afterMCPExecution` → the graft MCP calls, savings parsed from `result_json`.
  *   - `sessionEnd` → roll the closed session up into `session_summary` as Cursor.
+ *   - `sessionStart` → show the no-install learning offer once at session start.
  */
 import { rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { hooksShim } from '../claude/shim-template.js';
 import type { PlannedWrite } from './plan.js';
 import { writeOwned, isGraftEntry, readJsonObject, type ConfigWrite } from './config-write.js';
@@ -58,15 +59,14 @@ export function cursorHookTargets(repo: string, name: Brand = 'graft'): PlannedW
     {
       hostId: 'cursor', id: 'cursor-hooks',
       path: configPathFor(repo),
-      scope: 'repo', kind: 'hook', what: 'postToolUse / afterMCPExecution / sessionEnd',
+      scope: 'repo', kind: 'hook', what: 'Cursor session and tool hooks',
     },
   ];
 }
 
 /**
  * The graft hook entries Cursor should carry. `matcher` is set only where Cursor
- * filters by tool (postToolUse); `afterMCPExecution` fires for every MCP tool and
- * `sessionEnd` for none, so they carry no matcher.
+ * filters by tool (postToolUse); the lifecycle and MCP hooks carry no matcher.
  */
 interface DesiredEntry { event: string; matcher?: string; sub: string; }
 function desiredEntries(): DesiredEntry[] {
@@ -74,6 +74,7 @@ function desiredEntries(): DesiredEntry[] {
     { event: 'postToolUse', matcher: 'Read|Grep|Glob|Search|Shell', sub: 'cursor-post-tool' },
     { event: 'afterMCPExecution', sub: 'cursor-mcp' },
     { event: 'sessionEnd', sub: 'cursor-session-end' },
+    { event: 'sessionStart', sub: 'cursor-session-start' },
   ];
 }
 
@@ -86,6 +87,11 @@ function desiredEntries(): DesiredEntry[] {
  */
 export function installCursorHooks(repo: string, name: Brand = 'graft'): ConfigWrite[] {
   const shimPath = shimPathFor(repo, name);
+  // Project hooks run from the project root, so the command names the shim by its
+  // repo-relative path (#648): an absolute path baked in here is committed to
+  // `.cursor/hooks.json` and breaks for every other checkout of the repo. Forward
+  // slashes keep the committed file identical on Windows.
+  const shimRel = cursorHookShimRelPath(name).split(sep).join('/');
   const shimWrite = writeOwned('cursor-hook-shim', shimPath, hooksShim(), 0o755);
   // A repo moving to trail's names: graft's shim goes, and its entries are
   // replaced below (`isGraftEntry` knows both names).
@@ -105,7 +111,7 @@ export function installCursorHooks(repo: string, name: Brand = 'graft'): ConfigW
     if (hooks[d.event] !== undefined && !Array.isArray(hooks[d.event])) return [shimWrite, skipped];
     const prior: unknown[] = Array.isArray(hooks[d.event]) ? hooks[d.event] : [];
     // D116 item 6: fails open, like every Trail hook command, so a missing shim never shows a hook error.
-    const command = failOpen(`node "${shimPath}" ${d.sub}`);
+    const command = failOpen(`node "${shimRel}" ${d.sub}`);
     const entry = d.matcher ? { matcher: d.matcher, command } : { command };
     hooks[d.event] = [...prior.filter((e) => !isGraftEntry(e)), entry];
   }

@@ -14,9 +14,16 @@ import type { HookOut } from '../skills/types.js';
  * the installed hook entries carry. */
 export const CHILD_TIMEOUT_MS = 8000;
 
+/** The env a hook's graft child runs with. In a repo on trail with no map yet, the
+ * child starts its first build and answers at once: the wait it would otherwise do
+ * (graph/refresh.ts) outlasts any hook's budget. */
+function hookChildEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, GRAFT_FIRST_BUILD_WAIT_MS: '0' };
+}
+
 /**
- * Append `--dir <contextDir>` for the hooks' own `graft ask`/`graft check`
- * children — the one place the hooks spawn the CLI itself rather
+ * Append `--dir <contextDir>` for the hooks' own `graft ask` child (post-edit's
+ * `graft check` runs in stale-count-run.ts, which does the same) — the one place the hooks spawn the CLI itself rather
  * than reading `graft/` off disk (which already resolves through
  * `resolveContextDir` inside `util/state.ts` and `claude/stats.ts`). A no-op
  * when `GRAFT_DIR` isn't set, so an unconfigured repo's spawned CLI sees
@@ -35,7 +42,7 @@ export function graftJson(dir: string, args: string[], timeout: number = CHILD_T
     // out to the real CLI (which isn't built relative to the TS source under test).
     const cliPath = process.env.GRAFT_TEST_CLI ?? graftCliPath();
     const out = execFileSync(process.execPath, [cliPath, ...args],
-      { cwd: dir, encoding: 'utf8', timeout, input, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'ignore'], windowsHide: true });
+      { cwd: dir, encoding: 'utf8', timeout, input, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'ignore'], windowsHide: true, env: hookChildEnv() });
     return JSON.parse(out);
   } catch (e: any) {
     // `graft check` exits non-zero when the graph is stale (by design) but still
@@ -68,7 +75,7 @@ export function graftJsonWithin(dir: string, args: string[], timeout: number, in
     };
     try {
       const cliPath = process.env.GRAFT_TEST_CLI ?? graftCliPath();
-      const child = spawn(process.execPath, [cliPath, ...args], { cwd: dir, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+      const child = spawn(process.execPath, [cliPath, ...args], { cwd: dir, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, env: hookChildEnv() });
       let out = '';
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', (chunk: string) => { out += chunk; });
@@ -102,12 +109,22 @@ export function emit(eventName: string, additionalContext: string): void {
  * A block (Stop: the agent goes on with `reason`; UserPromptSubmit: the
  * prompt goes no further) is the whole answer, never beside a notice or
  * context. Otherwise context is `hookSpecificOutput.additionalContext`, which
- * the agent reads (Stop has none), and a notice is the top-level
- * `systemMessage`, which the person reads.
+ * the agent reads, and a notice is the top-level `systemMessage`, which the
+ * person reads.
+ *
+ * A Stop's `additionalContext` keeps the turn going just as a block does, so
+ * a Stop carries only a block there, never passive context. With `stopContext`
+ * (stop.ts `stopTakesContext`: Claude Code 2.1.163 or later) a Stop's block
+ * goes out that way: the person sees "Stop hook feedback", where a block
+ * reads "Stop hook error". Without it, every host gets the block it acts on.
  */
-export function emitHook(eventName: string, out: HookOut): void {
+export function emitHook(eventName: string, out: HookOut, opts: { stopContext?: boolean } = {}): void {
   if (out.block) {
-    process.stdout.write(JSON.stringify({ decision: 'block', reason: out.block }));
+    const answer =
+      eventName === 'Stop' && opts.stopContext
+        ? { hookSpecificOutput: { hookEventName: 'Stop', additionalContext: out.block } }
+        : { decision: 'block', reason: out.block };
+    process.stdout.write(JSON.stringify(answer));
     return;
   }
   const context = eventName === 'Stop' ? '' : out.context ?? '';
